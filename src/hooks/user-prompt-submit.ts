@@ -2,7 +2,8 @@ import { readFileSync } from 'node:fs'
 import { saveSessionState as saveSState, extractSessionStateFromTranscript, readRecentHandoffs, extractHandoffDescription, recordOriginFromNewestHandoff } from '../features/session-state.js'
 import { readConfig } from '../config.js'
 import { loadCalibration } from '../features/calibration.js'
-import { contextSizeOf, exceedsContextPct } from '../features/context-limit.js'
+import { contextSizeOf, contextLimitForModel } from '../features/context-limit.js'
+import { decideContextRotation, isHeavyPrompt, jobInProgress } from '../features/job-boundary.js'
 import { homedir } from 'node:os'
 import { resolve } from 'node:path'
 import { logActivity } from '../features/activity-log.js'
@@ -97,13 +98,35 @@ export async function handleUserPromptSubmitHook(): Promise<void> {
     const wasteFactor = analysis.baseline > 0
       ? Math.round(analysis.current / analysis.baseline)
       : 0
-    const context = exceedsContextPct(analysis.contextSize, analysis.model, config.rotation.contextBlockPct)
+    // Past the context limit a prompt still goes through while a job is in
+    // progress (uncommitted or unpushed work), up to the hard limit. See
+    // features/job-boundary.ts.
+    const jobCwd = hookInput.cwd || analysis.cwd || null
+    const rotation = decideContextRotation({
+      contextSize: analysis.contextSize,
+      limit: contextLimitForModel(analysis.model),
+      blockPct: config.rotation.contextBlockPct,
+      graceOverPct: config.rotation.graceOverPct,
+      heavyAtPct: config.rotation.heavyAtPct,
+      heavy: isHeavyPrompt(hookInput.prompt, config.rotation.heavyCommands),
+      job: () => jobInProgress(jobCwd),
+    })
+    const context = { exceeded: rotation.rotate, pct: Math.round(rotation.pct) }
     const wasteBlock = analysis.turns >= cal.minTurns && wasteFactor >= cal.wasteThreshold
 
     if (!context.exceeded && !wasteBlock) {
+      if (rotation.reason === 'job-in-progress') {
+        logActivity({
+          type: 'context_warning',
+          session: sessionId.slice(0, 8),
+          message: `ALLOWED prompt — context ${context.pct}% full, past the ${config.rotation.contextBlockPct}% limit: ` +
+            `job in progress (${rotation.job?.why}); rotates at the next boundary or at ${rotation.hardPct}%`,
+        }).catch(() => {})
+      }
       process.stdout.write('{}')
       return
     }
+    const heavyEarly = rotation.rotate && rotation.reason === 'heavy-job'
 
     // BLOCK — save context and tell the user
     blocked[sessionId] = true
@@ -140,7 +163,8 @@ export async function handleUserPromptSubmitHook(): Promise<void> {
       type: 'context_warning',
       session: sessionId.slice(0, 8),
       message: context.exceeded
-        ? `BLOCKED prompt — context ${context.pct}% full (${Math.round(analysis.contextSize / 1000)}k tokens, limit ${config.rotation.contextBlockPct}%)`
+        ? `BLOCKED prompt — context ${context.pct}% full (${Math.round(analysis.contextSize / 1000)}k tokens, limit ${config.rotation.contextBlockPct}%` +
+          (heavyEarly ? `; heavy command, rotating first` : rotation.reason === 'hard-limit' ? `; hard limit ${rotation.hardPct}%` : ``) + `)`
         : `BLOCKED prompt — ${wasteFactor}x waste factor (${Math.round(analysis.current / 1000)}k/turn vs ${Math.round(analysis.baseline / 1000)}k baseline)`,
     }).catch(() => {})
 
@@ -164,8 +188,11 @@ export async function handleUserPromptSubmitHook(): Promise<void> {
         (context.exceeded
           ? `║  clauditor: Context window is ${context.pct}% full                        ║\n` +
             `╚══════════════════════════════════════════════════════════════╝\n\n` +
-            `This session is at ${Math.round(analysis.contextSize / 1000)}k tokens, past your ${config.rotation.contextBlockPct}% rotation limit.\n` +
-            `Every turn re-sends all of it.\n\n`
+            (heavyEarly
+              ? `This session is at ${Math.round(analysis.contextSize / 1000)}k tokens, close to your ${config.rotation.contextBlockPct}% rotation limit, ` +
+                `and this prompt starts a heavy command.\nRotating first so it runs in a fresh session.\n\n`
+              : `This session is at ${Math.round(analysis.contextSize / 1000)}k tokens, past your ${config.rotation.contextBlockPct}% rotation limit.\n` +
+                `Every turn re-sends all of it.\n\n`)
           : `║  clauditor: Session using ${wasteFactor}x more quota than necessary  ║\n` +
             `╚══════════════════════════════════════════════════════════════╝\n\n` +
             `Your turns started at ${Math.round(analysis.baseline / 1000)}k tokens.\n` +

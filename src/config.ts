@@ -22,6 +22,19 @@ export interface ClauditorUserConfig {
     minTurns: number
     /** Also rotate once context reaches this % of the model's window (0 = off) */
     contextBlockPct: number
+    /**
+     * Grace band above contextBlockPct, as a % of it (0 = off). While the repo
+     * has uncommitted or unpushed work, prompts go through until context
+     * passes contextBlockPct * (1 + graceOverPct / 100).
+     */
+    graceOverPct: number
+    /**
+     * Rotate early, at this % of contextBlockPct, when a prompt starts one of
+     * heavyCommands and no job is in progress (0 = off).
+     */
+    heavyAtPct: number
+    /** Slash commands that start a token-heavy job, e.g. ["app-audit", "refactor"] */
+    heavyCommands: string[]
     /** Command shown for resuming when the session isn't under `clauditor run` */
     resumeCommand: string
   }
@@ -42,6 +55,9 @@ const DEFAULTS: ClauditorUserConfig = {
     threshold: 100_000,
     minTurns: 30,
     contextBlockPct: 0,
+    graceOverPct: 0,
+    heavyAtPct: 0,
+    heavyCommands: [],
     resumeCommand: 'clauditor run -- "/clauditor continue"',
   },
   notifications: {

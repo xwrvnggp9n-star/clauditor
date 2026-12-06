@@ -17,6 +17,7 @@ import { readConfig } from '../config.js'
 import { contextLimitForModel, contextSizeOf, exceedsContextPct } from '../features/context-limit.js'
 import { loadCalibration } from '../features/calibration.js'
 import { requestRotation, manualRestartSteps } from '../features/auto-rotate.js'
+import { hardLimitPct, reachedExactPct } from '../features/job-boundary.js'
 import { requestLogSummary } from '../features/request-log.js'
 import { readStdin, outputDecision, writeJsonFileAtomic, readJsonFile } from './shared.js'
 
@@ -626,7 +627,11 @@ function checkSessionRotationBlock(sessionId: string, turns: TurnMetrics[], mode
   const config = readConfig()
   if (!config.rotation.enabled) return null
 
-  const contextBlock = checkContextPctBlock(sessionId, turns, model, config.rotation.contextBlockPct)
+  // Mid-turn a job is in flight by definition, so this block waits for the
+  // hard limit (the limit plus the grace band; equal to the limit with no band).
+  const hardPct = hardLimitPct(config.rotation.contextBlockPct, config.rotation.graceOverPct)
+  const contextBlock = checkContextPctBlock(sessionId, turns, model, hardPct,
+    hardPct > config.rotation.contextBlockPct)
   if (contextBlock) return contextBlock
 
   // Use calibrated threshold (auto-computed from user's own session history)
@@ -704,11 +709,15 @@ function checkContextPctBlock(
   turns: TurnMetrics[],
   model: string | null,
   blockPct: number,
+  /** blockPct is a hard limit past a grace band: compare exactly, not on the rounded percentage */
+  exact = false,
 ): HookDecision | null {
   if (turns.length < 5) return null
   const contextSize = contextSizeOf(turns[turns.length - 1].usage)
-  const { exceeded, pct } = exceedsContextPct(contextSize, model, blockPct)
+  const { exceeded, pct, limit } = exceedsContextPct(contextSize, model, blockPct)
   if (!exceeded) return null
+  // 22.5% rounds to 23%: without this a 23% hard limit would cut a turn at 22.5%.
+  if (exact && !reachedExactPct(contextSize, limit, blockPct)) return null
 
   const blockedAt = readJsonFile<Record<string, number>>(BLOCK_NUDGE_FILE, {})
   const key = `ctx-${sessionId}`
